@@ -265,6 +265,25 @@ def test_the_ws_pool_keeps_what_positions_and_orders_hold(feed):
         market_data_service._held.pop("pending_orders", None)
 
 
+async def test_the_leader_holds_open_positions_without_the_risk_loop(client, feed):
+    # RISK_SHARDS > 1: the risk loop runs (and holds) on another worker; the
+    # leader's order poller pins the open-position tokens for its WS pool.
+    await Position(
+        user_id=client.id,
+        instrument=GOLD_CE.model_copy(update={"token": "557"}),
+        segment_type="MCX_OPTION",
+        product_type="MIS",
+        quantity=-100,
+        status=PositionStatus.OPEN,
+    ).insert()
+    try:
+        await matching_engine.trigger_pending_orders()
+        assert 557 in zerodha._protected_now()
+    finally:
+        market_data_service._held.pop("positions", None)
+        market_data_service._held.pop("pending_orders", None)
+
+
 async def test_a_parked_entry_legs_check_against_its_own_limit(client, monkeypatch):
     # LTP 100: a BUY LIMIT 90 with SL 95 passed the LTP check, then filled at
     # 90 with its SL already through the book.
