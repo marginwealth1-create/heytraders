@@ -5,7 +5,8 @@ worker that once led the feed kept serving its frozen in-memory prices.
 
 - Only the feed leader prices from its own state; any other worker reads the
   leader's mdlive snapshot first.
-- Losing the feed drops the frozen prices.
+- Losing the feed drops the frozen prices and closes its Kite socket; a
+  worker that isn't the feed leader caches no tick.
 - With no snapshot, a non-leader has no live price for a symbol token (no
   REST fallback), only the last one for display.
 - The leader keeps `mdlast` as fresh as mdlive (every few seconds).
@@ -33,6 +34,24 @@ def test_losing_the_feed_drops_its_frozen_prices():
         assert "TQS0" not in mds._state
         assert 777 not in zerodha.ticks_by_token and "TQSX" not in zerodha.ticks_by_symbol
     finally:
+        mds.set_feed_leader(False)
+
+
+def test_losing_the_feed_closes_its_kite_socket_and_ignores_late_ticks():
+    # 30 Nov, SX29V3: the ex-leader's socket stayed up 14 h after the handover,
+    # died at 07:06 IST, and its last tick (Friday's 211.75) priced a NIFTY PE
+    # entry at 09:51 while the book stood at 58.
+    stopped: list = []
+    tick = {"instrument_token": 778, "last_price": 211.75, "exchange_timestamp": 1}
+    try:
+        with patch.object(zerodha, "_stop_ticker", lambda: stopped.append(1)):
+            mds.set_feed_leader(True)
+            mds.set_feed_leader(False)
+        assert stopped == [1]
+        zerodha._handle_parsed_ticks([tick])  # a frame still in flight
+        assert 778 not in zerodha.ticks_by_token
+    finally:
+        zerodha.ticks_by_token.pop(778, None)
         mds.set_feed_leader(False)
 
 

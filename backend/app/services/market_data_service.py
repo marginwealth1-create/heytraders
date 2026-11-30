@@ -63,6 +63,10 @@ def set_feed_leader(is_leader: bool) -> None:
         try:
             from app.services.zerodha_service import zerodha  # noqa: PLC0415 — import cycle
 
+            # Its Kite WS pool too: left running, it refilled the maps below
+            # and froze them when it died hours later (30 Nov: a NIFTY PE was
+            # bought at Friday's 211.75 on the ex-leader, the book at 58).
+            zerodha._stop_ticker()
             zerodha.ticks_by_token.clear()
             zerodha.ticks_by_symbol.clear()
         except Exception:  # pragma: no cover - never break the lock handover

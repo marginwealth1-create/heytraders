@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import patch
 
-from app.services import zerodha_service
+from app.services import market_data_service as mds, zerodha_service
 from app.services.zerodha_service import zerodha
 
 
@@ -27,7 +27,7 @@ async def test_a_raw_tick_is_cached_not_published():
         "exchange_timestamp": 1,
     }
     try:
-        with patch.object(zerodha_service, "publish", publish):
+        with patch.object(zerodha_service, "publish", publish), patch.object(mds, "_is_feed_leader", True):
             zerodha._handle_parsed_ticks([tick])
             await asyncio.sleep(0)  # let any fire-and-forget publish run
         assert sent == []

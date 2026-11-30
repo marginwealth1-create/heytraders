@@ -2209,6 +2209,12 @@ class ZerodhaService:
         LTP as both bid and ask whenever one side of the book was empty —
         alternated with tick_loop's on the client: BUY / SELL flickered to
         the LTP on illiquid options and orders went in at it."""
+        from app.services import market_data_service as _mds  # noqa: PLC0415 — as everywhere here
+
+        # Only the feed leader's ticks are prices. Any other worker's quote
+        # path reads these maps too, and nothing keeps its socket alive.
+        if not _mds.is_feed_leader():
+            return
         # Capture once per batch — monotonic so it's immune to NTP
         # adjustments that could turn `now - received_at` negative and
         # silently bypass the tick-staleness order-validator guard.
