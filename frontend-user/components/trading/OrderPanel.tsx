@@ -83,10 +83,11 @@ export function OrderPanel({ instrument, ltp, bid, ask, open, high, low, close, 
   const isFno = seg.includes("FUTURE") || seg.includes("OPTION");
   const isEquity = seg.includes("EQUITY") || seg === "" /* treat unknown as equity */;
 
-  // Default product type: NRML for crypto/forex (no MIS auto-squareoff),
-  // MIS for Indian intraday. (Lot defaults now come from the server's
-  // resolved settings further below — admin is the source of truth.)
-  const defaultProduct: "MIS" | "NRML" | "CNC" = isCrypto || isForex ? "NRML" : "MIS";
+  // Default product type: MIS for all segments so new orders open on Intraday
+  // margin and roll to NRML at EOD / 03:30 IST carry-forward rollover.
+  // Passing NRML here caused netting_service to resolve Fixed-mode intraday
+  // margin as overnightMargin on Forex / Stocks / Indices / Commodities / Crypto.
+  const defaultProduct: "MIS" | "NRML" | "CNC" = "MIS";
 
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [orderType, setOrderType] = useState<OrderTab>("MARKET");

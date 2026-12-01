@@ -239,8 +239,10 @@ function TradeDetailSheetInner({ token, open, onClose, onSwap, initialSide, seed
   // currency-prefix logic below don't fork; both naturally fall into the
   // "treat as INR" branch.
   const isUsdQuoted = false;
-  const productType: "MIS" | "NRML" | "CNC" =
-    isCrypto || isForex ? "NRML" : "MIS";
+  // All segments open on Intraday (MIS) margin and roll to NRML at EOD /
+  // 03:30 IST rollover, so the Intraday and Carry Fwd tiles each show their
+  // respective configured margins.
+  const productType: "MIS" | "NRML" | "CNC" = "MIS";
 
   // ── Segment settings ──────────────────────────────────────────────
   // Admin's margin %/lot caps change rarely — 30 s refetch is plenty, and
@@ -1290,10 +1292,9 @@ function TradeDetailSheetInner({ token, open, onClose, onSwap, initialSide, seed
           );
           // Equity = total wallet (available + locked) + live open P/L.
           const equity = walletUsed + walletAvail + openUnrl;
-          // Carry-forward = overnight margin. Infoway (crypto/forex) has no
-          // separate carry tier — the posted margin is held forever — so it
-          // equals the intraday figure there.
-          const carryFwd = isInfowaySeg ? intradayMargin : carryforwardMargin;
+          // Carry-forward = overnight margin across all segments (Indian close
+          // or 03:30 IST international/crypto rollover).
+          const carryFwd = carryforwardMargin;
           return (
             <div className={`mt-4 grid gap-2 px-4 text-[11px] ${bonusFree > 0 || bonusLocked > 0 ? "grid-cols-2" : "grid-cols-3"}`}>
               <MarginCard
