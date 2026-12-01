@@ -25,7 +25,7 @@ from typing import Any
 
 from app.core.redis_client import cache_get, cache_set, publish, publish_batch
 from app.models.instrument import Instrument  # noqa: F401 — kept for downstream imports
-from app.utils.decimal_utils import quantize_basis, quantize_money, to_decimal
+from app.utils.decimal_utils import quantize_basis, to_decimal
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +52,25 @@ _is_feed_leader: bool = False
 
 
 def set_feed_leader(is_leader: bool) -> None:
-    """Called by main.py when this worker (de)acquires the feed leader lock."""
+    """Called by main.py when this worker (de)acquires the feed leader lock.
+    Losing it freezes this worker's in-memory prices where they stood; they
+    are dropped, so as a non-leader it reads the leader's mdlive snapshot
+    like any other worker instead of serving them as live."""
     global _is_feed_leader
+    if _is_feed_leader and not is_leader:
+        _state.clear()
+        _quote_cache.clear()
+        try:
+            from app.services.zerodha_service import zerodha  # noqa: PLC0415 — import cycle
+
+            # Its Kite WS pool too: left running, it refilled the maps below
+            # and froze them when it died hours later (30 Nov: a NIFTY PE was
+            # bought at Friday's 211.75 on the ex-leader, the book at 58).
+            zerodha._stop_ticker()
+            zerodha.ticks_by_token.clear()
+            zerodha.ticks_by_symbol.clear()
+        except Exception:  # pragma: no cover - never break the lock handover
+            logger.debug("ex_leader_tick_clear_failed", exc_info=True)
     _is_feed_leader = bool(is_leader)
 
 
@@ -925,21 +942,23 @@ _LAST_QUOTE_KEY = "mdlast:{token}"
 _LAST_QUOTE_TTL_SEC = 7 * 86400  # a week — covers weekend / holiday feed gaps
 
 
+def _last_quote_doc(q: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ltp": float(q["ltp"]),
+        "open": float(q.get("open") or 0),
+        "high": float(q.get("high") or 0),
+        "low": float(q.get("low") or 0),
+        "prev_close": float(q.get("prev_close") or 0),
+        "source": q.get("source"),
+        "ts": int(_t.time() * 1000),
+    }
+
+
 async def _persist_last_quote(token: str, q: dict[str, Any]) -> None:
     try:
         if float(q.get("ltp") or 0) > 0:
             await cache_set(
-                _LAST_QUOTE_KEY.format(token=token),
-                {
-                    "ltp": float(q["ltp"]),
-                    "open": float(q.get("open") or 0),
-                    "high": float(q.get("high") or 0),
-                    "low": float(q.get("low") or 0),
-                    "prev_close": float(q.get("prev_close") or 0),
-                    "source": q.get("source"),
-                    "ts": int(_t.time() * 1000),
-                },
-                ttl_sec=_LAST_QUOTE_TTL_SEC,
+                _LAST_QUOTE_KEY.format(token=token), _last_quote_doc(q), ttl_sec=_LAST_QUOTE_TTL_SEC
             )
     except Exception:  # pragma: no cover - cache write must never break a quote
         pass
@@ -984,14 +1003,25 @@ _MDLIVE_TTL_SEC = 30
 FEED_SUBSCRIBE_CHANNEL = "feed:subscribe"
 
 
+# The leader refreshes each token's `mdlast` this often alongside mdlive.
+# Written only by a warm get_quote before, it held a 25 Nov price (260) for
+# SILVER26NOV153000CE on 26 Nov while the contract traded at 600, and every
+# worker that found no mdlive for a moment showed that on the admin
+# Positions page — the row flickered between the two.
+_MDLAST_EVERY_SEC = 5.0
+_mdlast_written: dict[str, float] = {}
+
+
 async def _write_mdlive_batch(items: list[tuple[str, dict[str, Any]]]) -> None:
-    """Leader-only: mirror this tick's live quotes to Redis in ONE pipeline.
-    Best-effort — a cache write must never break the tick loop."""
+    """Leader-only: mirror this tick's live quotes to Redis in ONE pipeline,
+    and every _MDLAST_EVERY_SEC their `mdlast`. Best-effort — a cache write
+    must never break the tick loop."""
     if not items:
         return
     try:
         from app.core.redis_client import get_redis
 
+        now = _t.time()
         pipe = get_redis().pipeline(transaction=False)
         for token, payload in items:
             pipe.set(
@@ -999,6 +1029,13 @@ async def _write_mdlive_batch(items: list[tuple[str, dict[str, Any]]]) -> None:
                 json.dumps(payload, default=str),
                 ex=_MDLIVE_TTL_SEC,
             )
+            if now - _mdlast_written.get(token, 0.0) >= _MDLAST_EVERY_SEC:
+                _mdlast_written[token] = now
+                pipe.set(
+                    _LAST_QUOTE_KEY.format(token=token),
+                    json.dumps(_last_quote_doc(payload), default=str),
+                    ex=_LAST_QUOTE_TTL_SEC,
+                )
         await pipe.execute()
     except Exception:  # pragma: no cover - never break the tick on a cache hiccup
         logger.debug("mdlive_write_failed", exc_info=True)
@@ -1240,7 +1277,9 @@ async def get_quote(token: str) -> dict[str, Any]:
             st_cold = float(st.get("ltp") or 0) <= 0
         except Exception:
             st_cold = True
-    if st_cold:
+    # Only the feed leader's `_state` is live; any other worker reads the
+    # leader's snapshot first, however warm its own state looks.
+    if st_cold or not _is_feed_leader:
         live = await _read_mdlive(token)
         if live is not None:
             out = dict(live)
@@ -1261,7 +1300,15 @@ async def get_quote(token: str) -> dict[str, Any]:
                 subscribe([token])
             except Exception:  # pragma: no cover - never break a quote
                 logger.debug("quote_cold_subscribe_failed", exc_info=True)
-    q = await _ensure_quote(token)
+            if not _is_feed_leader:
+                # No feed runs here and a symbol feed has no REST fallback:
+                # no live price, the last one for display.
+                out = await _attach_last_quote(token, _empty_quote(token))
+                _quote_cache[token] = (now_ms, out)
+                return out
+    # A non-leader starts from nothing (only a Kite REST snapshot can price
+    # it here), never from its own `_state`.
+    q = await _ensure_quote(token) if _is_feed_leader else _empty_quote(token)
     out = await _overlay_all(token, q)
     await _persist_last_quote(token, out)
     out = await _attach_last_quote(token, out)
@@ -1296,8 +1343,8 @@ async def get_display_ltp(token: str) -> Decimal:
     q = await get_quote(token)
     live = to_decimal(q.get("ltp") or 0)
     if live > 0:
-        return quantize_money(live)
-    return quantize_money(to_decimal(q.get("last_ltp") or 0))
+        return quantize_basis(live)
+    return quantize_basis(to_decimal(q.get("last_ltp") or 0))
 
 
 def get_ltp_instant(token: str) -> Decimal | None:

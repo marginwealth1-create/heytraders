@@ -99,7 +99,6 @@ function txColor(tt: string, amt: number, narration?: string): string {
 export function LedgerSheet({ open, onClose, user }: Props) {
   const qc = useQueryClient();
   const [amount, setAmount] = useState("");
-  const [narration, setNarration] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   const { data, isLoading } = useQuery({
@@ -142,12 +141,13 @@ export function LedgerSheet({ open, onClose, user }: Props) {
   const net = Number(summary?.net ?? 0);
 
   const adjustMut = useMutation({
-    mutationFn: ({ signedAmount, narration }: { signedAmount: number; narration: string }) =>
-      UsersAPI.walletAdjust(user!.id, { amount: signedAmount, narration, transaction_type: "ADJUSTMENT" }),
+    // No narration (operator 2026-11-26): the client's ledger labels the row
+    // "Deposit by admin" / "Withdrawal by admin" by its sign.
+    mutationFn: (signedAmount: number) =>
+      UsersAPI.walletAdjust(user!.id, { amount: signedAmount, narration: "", transaction_type: "ADJUSTMENT" }),
     onSuccess: () => {
       toast.success("Wallet adjusted");
       setAmount("");
-      setNarration("");
       qc.invalidateQueries({ queryKey: ["admin", "users"] });
       qc.invalidateQueries({ queryKey: ["admin", "ledger", "user", user!.id] });
       qc.invalidateQueries({ queryKey: ["admin", "user", user!.id] });
@@ -161,8 +161,7 @@ export function LedgerSheet({ open, onClose, user }: Props) {
   const submitAdjust = (direction: "add" | "deduct") => {
     const n = Number(amount);
     if (!Number.isFinite(n) || n <= 0) { toast.error("Amount must be a positive number"); return; }
-    if (!narration.trim()) { toast.error("Narration is required"); return; }
-    adjustMut.mutate({ signedAmount: direction === "add" ? n : -n, narration: narration.trim() });
+    adjustMut.mutate(direction === "add" ? n : -n);
   };
 
   const visibleTxns = txns.slice(0, visibleCount);
@@ -199,10 +198,6 @@ export function LedgerSheet({ open, onClose, user }: Props) {
             <div>
               <Label htmlFor="adjust-amount">Amount (₹)</Label>
               <Input id="adjust-amount" type="number" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" />
-            </div>
-            <div>
-              <Label htmlFor="adjust-narration">Narration</Label>
-              <Input id="adjust-narration" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder="Reason for adjustment" />
             </div>
             <div className="flex gap-2">
               <Button className="flex-1" onClick={() => submitAdjust("add")} disabled={adjustMut.isPending}>

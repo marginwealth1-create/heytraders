@@ -939,6 +939,19 @@ async def trigger_pending_orders() -> int:
     # Keep parked-order tokens live in `_state` even when nobody has the chart
     # open — otherwise get_ltp_instant below reads a frozen price.
     market_data_service.hold_tokens("pending_orders", {o.instrument.token for o in rows})
+    # Open positions' tokens too: with RISK_SHARDS > 1 the risk loop holds them
+    # on another worker, and this one (the leader) runs the WS pool.
+    try:
+        from app.models.position import Position, PositionStatus
+
+        market_data_service.hold_tokens(
+            "positions",
+            await Position.get_motor_collection().distinct(
+                "instrument.token", {"status": PositionStatus.OPEN.value}
+            ),
+        )
+    except Exception:
+        logger.warning("open_position_hold_failed", exc_info=True)
     if not rows:
         return 0
 

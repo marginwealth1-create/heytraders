@@ -2204,9 +2204,21 @@ class ZerodhaService:
                     pass
 
     def _handle_parsed_ticks(self, ticks: list[dict[str, Any]]) -> None:
-        """Cache each tick and fan it out to Redis. Runs on the event loop
-        (called from the receive loop), so publishes are fire-and-forget
-        tasks rather than cross-thread ``run_coroutine_threadsafe`` calls."""
+        """Cache each tick. Runs on the event loop (called from the receive
+        loop). The fan-out to clients is market_data_service.tick_loop's
+        alone: it batches every ticking token into one pipeline, applies the
+        admin spread and publishes only on a change. A raw per-tick publish
+        here as well (one task + one pool connection per tick) exhausted the
+        Redis pool 4,915 times on 26 Nov, and its frames — no spread, and the
+        LTP as both bid and ask whenever one side of the book was empty —
+        alternated with tick_loop's on the client: BUY / SELL flickered to
+        the LTP on illiquid options and orders went in at it."""
+        from app.services import market_data_service as _mds  # noqa: PLC0415 — as everywhere here
+
+        # Only the feed leader's ticks are prices. Any other worker's quote
+        # path reads these maps too, and nothing keeps its socket alive.
+        if not _mds.is_feed_leader():
+            return
         # Capture once per batch — monotonic so it's immune to NTP
         # adjustments that could turn `now - received_at` negative and
         # silently bypass the tick-staleness order-validator guard.
@@ -2287,11 +2299,6 @@ class ZerodhaService:
                 payload["exchange"] = sym_info.get("exchange", "")
                 self.ticks_by_symbol[payload["symbol"]] = payload
             self.ticks_by_token[token] = payload
-
-            try:
-                asyncio.create_task(publish(f"market:tick:{token}", payload))
-            except Exception:
-                pass
 
     # ── Binary tick parser (port of the Kite protocol) ──────────────
     # Faithful Python port of the KiteTicker / kiteconnectjs binary frame
